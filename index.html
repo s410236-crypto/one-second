@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>每天一秒</title>
+<link rel="manifest" href="manifest.json">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="claude:search" content="每天一秒影片日記，類似 1 Second Everyday。每天錄一段影片，挑出其中一秒，放進月曆，再把整個月串成一支回憶影片。">
+<style>
+:root{--bg:#eef1f4;--fg:#17202b;--card:#fff;--mute:#66717f;--hot:#c8321f;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);color-scheme:light}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#121a24;--fg:#e8edf3;--card:#1e2936;--mute:#93a0b0;--hot:#ff6a52;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#121a24;--fg:#e8edf3;--card:#1e2936;--mute:#93a0b0;--hot:#ff6a52;color-scheme:dark}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
+main{max-width:440px;margin:auto;padding:16px}
+h1{font-size:2rem;margin:0}p{margin:4px 0;color:var(--mute)}
+button{font:inherit;border:0;border-radius:8px;padding:10px 14px;background:var(--card);color:var(--fg)}
+button.go{background:var(--hot);color:var(--bg);font-weight:700;width:100%;margin-top:8px}
+nav{display:flex;justify-content:space-between;align-items:center;margin:12px 0}
+#grid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px}
+#grid button{aspect-ratio:3/4;padding:2px;background-size:cover;background-position:center;font-size:.8rem}
+#grid button.has{background:var(--hot);color:var(--bg);font-weight:700}
+#grid button.today{outline:2px solid var(--fg)}
+dialog{background:var(--bg);color:var(--fg);border:0;border-radius:12px;width:min(88vw,360px);padding:14px}
+dialog video,canvas{width:100%;max-height:60vh;object-fit:contain;background:#000;border-radius:8px}
+input[type=range]{width:100%;accent-color:var(--hot)}
+.row{display:flex;gap:8px;margin-top:8px}.row button{flex:1}
+</style>
+</head>
+<body>
+<main>
+<h1>每天一秒</h1>
+<p>點日期，錄幾秒，挑出最值得記得的那一秒。</p>
+<button class="go" id="today">錄今天的一秒</button>
+<nav><button id="prev" aria-label="上個月">‹</button><b id="month"></b><button id="next" aria-label="下個月">›</button></nav>
+<div id="grid"></div>
+<button class="go" id="play">播放這個月</button>
+<button class="go" id="year">播放這一年</button>
+<p id="msg" role="status"></p>
+</main>
+<input type="file" id="file" accept="video/*" capture="environment" hidden>
+<input type="file" id="album" accept="video/*" hidden>
+
+<dialog id="edit">
+<b id="eTitle"></b>
+<video id="ev" playsinline webkit-playsinline muted autoplay controls preload="auto"></video>
+<p>拖動選擇要保留的那一秒</p>
+<input type="range" id="start" min="0" step="0.1" aria-label="起始時間">
+<button class="go" id="save">儲存這一秒</button>
+<div class="row"><button id="redo">重新錄影</button><button id="pick">從相簿選</button></div>
+<div class="row"><button id="del">刪除</button><button id="close">關閉</button></div>
+</dialog>
+
+<dialog id="show">
+<canvas id="cv" width="720" height="1280"></canvas>
+<button class="go" id="export" hidden>下載影片</button>
+<div class="row"><button id="again">重播</button><button id="shut">關閉</button></div>
+</dialog>
+<video id="pv" playsinline hidden></video>
+
+<script>
+const $=id=>document.getElementById(id);
+const pad=n=>String(n).padStart(2,'0');
+const key=d=>d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());
+let view=new Date(); view.setDate(1);
+let clips={}, db=null, day, cur, url, busy=false, stop=false, downloads=null, out=null;
+
+function openDB(){return new Promise((ok,no)=>{const r=indexedDB.open('1se',1);
+ r.onupgradeneeded=()=>r.result.createObjectStore('c',{keyPath:'day'});
+ r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)})}
+function store(fn){return new Promise((ok,no)=>{const t=db.transaction('c','readwrite');const r=fn(t.objectStore('c'));
+ t.oncomplete=()=>ok(r.result);t.onerror=t.onabort=()=>no(t.error)})}
+
+function render(){
+ const y=view.getFullYear(),m=view.getMonth(),g=$('grid');
+ $('month').textContent=y+' 年 '+(m+1)+' 月';
+ g.textContent='';
+ for(const w of '日一二三四五六'){const s=document.createElement('span');s.textContent=w;s.style.textAlign='center';g.append(s)}
+ for(let i=0;i<view.getDay();i++)g.append(document.createElement('span'));
+ const now=key(new Date());
+ for(let d=1;d<=new Date(y,m+1,0).getDate();d++){
+  const k=key(new Date(y,m,d)),b=document.createElement('button');
+  b.textContent=d;b.disabled=k>now;
+  if(clips[k]){b.className='has'}
+  if(k===now)b.classList.add('today');
+  b.onclick=()=>choose(k);g.append(b);
+ }
+}
+function choose(k){day=k;if(clips[k])editor(clips[k].blob,clips[k].start);else $('file').click()}
+function editor(blob,start){
+ cur=blob;const v=$('ev');
+ if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(blob);
+ $('eTitle').textContent=day;$('save').disabled=false;
+ v.onloadedmetadata=()=>{const d=isFinite(v.duration)?v.duration:1;$('start').max=Math.max(0,d-1);
+  $('start').value=start;v.currentTime=start||0.01;$('save').disabled=false;v.play().catch(()=>{})};
+ v.onerror=()=>{$('eTitle').textContent='無法讀取這段影片，請換一段'};
+ v.ontimeupdate=()=>{const s=+$('start').value;if(v.currentTime>s+1||v.currentTime<s-.2)v.currentTime=s};
+ v.onended=()=>{v.currentTime=+$('start').value;v.play()};
+ if(!$('edit').open)$('edit').showModal();
+ v.muted=true;v.src=url;v.load();
+ v.play().catch(()=>{$('eTitle').textContent=day+'（請按影片上的播放鍵）'});
+}
+$('start').oninput=()=>{$('ev').currentTime=+$('start').value};
+for(const id of ['file','album'])$(id).onchange=e=>{const f=e.target.files[0];e.target.value='';
+ if(!f)return;if(f.size>150e6){$('msg').textContent='影片太大了，請錄短一點（幾秒就好）。';return}editor(f,0)};
+$('redo').onclick=()=>$('file').click();
+$('pick').onclick=()=>$('album').click();
+$('today').onclick=()=>{view=new Date();view.setDate(1);render();choose(key(new Date()))};
+$('close').onclick=()=>$('edit').close();
+$('edit').onclose=()=>$('ev').pause();
+$('save').onclick=async()=>{
+ const v=$('ev'),c=document.createElement('canvas');c.width=90;c.height=120;
+ const s=Math.max(90/v.videoWidth,120/v.videoHeight);
+ c.getContext('2d').drawImage(v,(90-v.videoWidth*s)/2,(120-v.videoHeight*s)/2,v.videoWidth*s,v.videoHeight*s);
+ const clip={day,blob:cur,start:+$('start').value,thumb:c.toDataURL('image/jpeg',.7)};
+ clips[day]=clip;$('edit').close();render();
+ try{if(!db)throw 0;await store(s=>s.put(clip));$('msg').textContent='已儲存 '+day}
+ catch{$('msg').textContent='無法永久儲存（空間不足或瀏覽器限制），關閉頁面後會消失。'}
+};
+$('del').onclick=async()=>{
+ if($('del').textContent==='刪除'){$('del').textContent='再按一次確認';return}
+ delete clips[day];$('del').textContent='刪除';$('edit').close();render();
+ try{await store(s=>s.delete(day))}catch{}
+};
+
+let ac,dest;
+function audio(){if(ac){ac.resume();return}
+ try{ac=new AudioContext();const n=ac.createMediaElementSource($('pv'));dest=ac.createMediaStreamDestination();
+ n.connect(ac.destination);n.connect(dest)}catch{}}
+const wait=(el,ev)=>new Promise((ok,no)=>{const t=setTimeout(no,8000);el.addEventListener(ev,()=>{clearTimeout(t);ok()},{once:true})});
+
+async function playMonth(record){
+ if(busy)return;
+ const prefix=key(view).slice(0,span),list=Object.keys(clips).filter(k=>k.startsWith(prefix)).sort();
+ if(!list.length){$('msg').textContent='這段期間還沒有片段，先錄一秒吧。';return}
+ audio();busy=true;stop=false;$('export').disabled=true;
+ if(!$('show').open)$('show').showModal();
+ const v=$('pv'),cv=$('cv'),x=cv.getContext('2d');let rec,parts=[];
+ try{
+  if(record){const s=cv.captureStream(30);if(dest)dest.stream.getAudioTracks().forEach(t=>s.addTrack(t));
+   rec=new MediaRecorder(s);rec.ondataavailable=e=>parts.push(e.data);rec.start();rec.pause()}
+  for(const k of list){
+   if(stop)break;
+   const u=URL.createObjectURL(clips[k].blob);
+   let p=wait(v,'loadeddata');v.src=u;v.load();await p;
+   p=wait(v,'seeked');v.currentTime=clips[k].start||0.01;await p;
+   try{await v.play()}catch{v.muted=true;await v.play()}
+   if(rec)rec.resume();
+   await new Promise(ok=>{const t0=performance.now();(function draw(){
+    const s=Math.min(720/v.videoWidth,1280/v.videoHeight),w=v.videoWidth*s,h=v.videoHeight*s;
+    x.fillStyle='#000';x.fillRect(0,0,720,1280);x.drawImage(v,(720-w)/2,(1280-h)/2,w,h);
+    x.fillStyle='#fff';x.shadowColor='#000';x.shadowBlur=8;x.font='bold 44px system-ui';x.fillText(k,36,1230);x.shadowBlur=0;
+    if(performance.now()-t0<1000&&!stop)requestAnimationFrame(draw);else ok()})()});
+   v.pause();if(rec)rec.pause();URL.revokeObjectURL(u);
+  }
+  if(rec){const p=wait(rec,'stop');rec.stop();await p;
+   if(!stop){const type=rec.mimeType||parts[0].type;
+    out={filename:'每天一秒-'+prefix+(type.includes('mp4')?'.mp4':'.webm'),data:new Blob(parts,{type})};
+    $('export').textContent='儲存 '+out.filename}}
+ }catch{$('msg').textContent='播放或製作失敗，請再試一次。';$('show').close()}
+ busy=false;$('export').disabled=false;
+}
+function reset(){out=null;$('export').textContent='製作可下載的影片'}
+let span=7;
+$('play').onclick=()=>{span=7;reset();playMonth(false)};
+$('year').onclick=()=>{span=4;reset();playMonth(false)};
+$('again').onclick=()=>playMonth(false);
+$('export').onclick=async()=>{
+ if(!out){playMonth(true);return}
+ try{await downloads.save(out)}catch{$('export').textContent='沒有下載成功，再按一次'}
+};
+$('shut').onclick=()=>$('show').close();
+$('show').onclose=()=>{stop=true;$('pv').pause()};
+$('prev').onclick=()=>{view.setMonth(view.getMonth()-1);render()};
+$('next').onclick=()=>{view.setMonth(view.getMonth()+1);render()};
+
+render();
+openDB().then(async d=>{db=d;(await store(s=>s.getAll())).forEach(c=>clips[c.day]=c);render()})
+ .catch(()=>{$('msg').textContent='這個瀏覽器無法儲存影片。'});
+if(window.MediaRecorder&&$('cv').captureStream){
+ downloads={save:async o=>{const f=new File([o.data],o.filename,{type:o.data.type});
+  if(navigator.canShare&&navigator.canShare({files:[f]}))return navigator.share({files:[f]});
+  const l=document.createElement('a');l.href=URL.createObjectURL(f);l.download=o.filename;l.click()}};
+ $('export').hidden=false}
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{$('msg').textContent='已可離線使用'}).catch(()=>{});
+</script>
+</body>
+</html>
